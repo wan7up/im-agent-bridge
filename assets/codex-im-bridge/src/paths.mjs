@@ -34,3 +34,4 @@ export const CODEX_CLI = process.env.CODEX_IM_CLI || CLI_CANDIDATES.find((file) 
 export const TIME_ZONE = process.env.CODEX_IM_TZ || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 export const LAUNCH_LABEL = 'com.codex.im-bridge';
 export const KEYCHAIN_SERVICE = 'codex-im-bridge.feishu';
+export const WEIXIN_KEYCHAIN_SERVICE = 'codex-im-bridge.weixin';

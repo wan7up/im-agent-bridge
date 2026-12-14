@@ -230,6 +230,15 @@ export class CodexGateway {
     return found;
   }
 
+  // 预览只查末尾几项，避免长任务每轮扫描全部工具记录。
+  async latestFinal(threadId, turnId) {
+    const { data } = await this.reader.call('thread/items/list', {
+      threadId, turnId, sortDirection: 'desc', limit: 5,
+    }, 3000);
+    return data.find(e => e.turnId === turnId && e.item.type === 'agentMessage'
+      && e.item.phase === 'final_answer')?.item.text;
+  }
+
   async turnItems(threadId, turnId) {
     const items = [];
     let cursor = null;

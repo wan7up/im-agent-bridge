@@ -1,7 +1,8 @@
+import { FeishuStream } from './feishu-stream.mjs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { TIME_ZONE } from './paths.mjs';
 import { clearSteer, clearStop, markSteer, markStop, stopTarget } from './steer.mjs';
+import { TIME_ZONE } from './paths.mjs';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -23,7 +24,7 @@ export const TIMING = {
 const CHANNEL_NAMES = { feishu: '飞书', weixin: '微信', sim: '本机模拟' };
 const LABEL_PREFIX = { feishu: 'F', weixin: 'W', sim: 'S' };
 
-const HELP = [
+const HELP_LINES = [
   '直接发消息就会转给 Codex，答复会回到这里。文字、图片、文件、语音、合并转发都可以发。',
   '引用一条消息再回复，Codex 会看到被引用的内容。',
   '',
@@ -34,7 +35,19 @@ const HELP = [
   '/返回　回到上一个会话',
   '/状态　查看当前会话和排队情况',
   '/停止　让 Codex 做完手头这一步就停下，并取消还没开始处理的消息',
-].join('\n');
+];
+const HELP = [...HELP_LINES, '/微信登录　把微信的绑定二维码发到这里，扫码后接入微信'].join('\n');
+
+// 微信不能回复到某条消息下面，也没有合并转发。
+export function helpText(channel) {
+  if (channel !== 'weixin') return HELP;
+  return [
+    '直接发消息就会转给 Codex，答复会发回这里。文字、图片、文件、语音都可以发。',
+    '引用一条消息再发，Codex 会看到被引用的内容。',
+    '要处理一阵的事，每过 3 分钟会说一声还在处理，做完就把答复发过来。',
+    ...HELP_LINES.slice(2),
+  ].join('\n');
+}
 
 export function parseCommand(text) {
   const match = /^[/／](\S+)\s*([\s\S]*)$/.exec(text.trim());
@@ -49,6 +62,7 @@ export function parseCommand(text) {
     back: 'back', '返回': 'back',
     status: 'status', '状态': 'status',
     stop: 'stop', '停止': 'stop', '停': 'stop',
+    '微信登录': 'weixin-login', '接入微信': 'weixin-login',
   };
   return table[name] ? { name: table[name], arg } : { name: 'unknown', arg: match[1] };
 }
@@ -177,8 +191,9 @@ function answerFailed(turn) {
 }
 
 export class Bridge {
-  constructor({ store, codex, channels, getConfig, addOwner, projectDir, log, now = Date.now, timing = TIMING, steerDir = null }) {
+  constructor({ store, codex, channels, getConfig, addOwner, projectDir, log, now = Date.now, timing = TIMING, steerDir = null, actions = {} }) {
     this.store = store;
+    this.stream = new FeishuStream(store, now, log);
     this.codex = codex;
     // { feishu: { reply, addTyping, removeReaction, markFailed?, prepare?, botOpenId? } }
     this.channels = channels;
@@ -192,6 +207,8 @@ export class Bridge {
     this.steerDir = steerDir;
     this.chains = new Map();
     this.ticking = false;
+    // 渠道自己的命令，例如 /微信登录。intercept(row) 返回 true 表示这条消息已被处理（例如登录时输入的数字）。
+    this.actions = actions;
   }
 
   owners(channel) {
@@ -202,7 +219,8 @@ export class Bridge {
   handleInbound(event) {
     const config = this.getConfig()?.[event.channel] ?? {};
     if (!event.messageId || !event.senderId) return null;
-    if (event.appId && config.appId && event.appId !== config.appId) return null;
+    const account = config.appId ?? config.accountId ?? null;
+    if (event.appId && account && event.appId !== account) return null;
     if (event.chatType && event.chatType !== 'p2p') {
       this.log?.info('忽略非私聊消息', { chatType: event.chatType });
       return null;
@@ -210,7 +228,7 @@ export class Bridge {
     if (event.senderType && event.senderType !== 'user') return null;
     const botOpenId = this.channels[event.channel]?.botOpenId;
     if (botOpenId && event.senderId === botOpenId) return null;
-    const chatKey = `${event.channel}:${config.appId ?? 'local'}:${event.senderId}`;
+    const chatKey = `${event.channel}:${account ?? 'local'}:${event.senderId}`;
     const meta = { ...(event.meta || {}), sentAt: event.createTime ?? null };
     const row = this.store.insertInbound({
       channel: event.channel,
@@ -222,6 +240,10 @@ export class Bridge {
       meta: JSON.stringify(meta),
     });
     if (!row) return null;
+    // 有答复正在退避重试时，用户发来新消息就马上再试一次。微信这时也拿到了新的回复令牌。
+    if (this.owners(event.channel).includes(event.senderId) && this.store.retryRepliesNow(chatKey)) {
+      this.log?.info('用户发来新消息，马上重试没发出去的答复', { chat: event.channel });
+    }
     return this.#serial(chatKey, () => this.#process(row));
   }
 
@@ -241,6 +263,7 @@ export class Bridge {
     const channel = this.channels[row.channel];
     try {
       await channel.reply(replyTarget(row), text, `cxim-${row.id}-${suffix}`, { chatId: row.chat_id });
+      this.store.markSaid(row.chat_key);
     } catch (error) {
       this.log?.warn('发送提示失败', { id: row.id, error: error.message });
     }
@@ -263,19 +286,26 @@ export class Bridge {
       this.store.updateInbox(row.id, { status: 'ignored' });
       return;
     }
-    const command = (!meta.type || meta.type === 'text') && row.text ? parseCommand(row.text) : null;
+    if (this.actions.intercept && await this.actions.intercept(row)) {
+      this.store.updateInbox(row.id, { status: 'command' });
+      return;
+    }
+    // 飞书有时把只有一行字的消息按富文本（post）发来，比如输入框把 /微信登录 显示成代码样式时。没有附件的富文本也认命令，带图片、文件的不认。
+    const plain = !meta.type || meta.type === 'text' || (meta.type === 'post' && !meta.resources?.length && !meta.merged);
+    const command = plain && row.text ? parseCommand(row.text) : null;
     if (command) {
       // 先把收着的图片转出去，命令（比如切换会话）只影响之后的消息。/停止 例外，收着的图片一并取消。
       if (command.name !== 'stop') await this.#flushHeld(row.chat_key, true);
       this.store.updateInbox(row.id, { status: 'command' });
-      await this.#say(row, await this.#command(row, command));
+      const answer = await this.#command(row, command);
+      if (answer) await this.#say(row, answer);
       return;
     }
     const imageOnly = !userText(row) && !meta.merged && meta.resources?.length > 0
       && meta.resources.every((resource) => resource.kind === 'image');
     const holding = this.store.heldRows(row.chat_key).length > 0;
     if (imageOnly || holding) {
-      const reactionId = await this.channels[row.channel].addTyping?.(row.message_id);
+      const reactionId = await this.channels[row.channel].addTyping?.(row.message_id, { chatId: row.chat_id });
       this.store.updateInbox(row.id, { status: 'held', reaction_id: reactionId ?? null });
       if (imageOnly) {
         this.log?.info('收到图片，等 10 秒看有没有文字', { id: row.id });
@@ -307,7 +337,7 @@ export class Bridge {
       const channel = this.channels[leader.channel];
       for (const row of rows.slice(0, -1)) {
         this.store.updateInbox(row.id, { status: 'merged', merged_into: leader.id });
-        await channel.removeReaction?.(row.message_id, row.reaction_id);
+        await channel.removeReaction?.(row.message_id, row.reaction_id, { chatId: row.chat_id });
       }
       this.log?.info('合并先后发来的消息', { ids: rows.map((row) => row.id), leader: leader.id });
     }
@@ -326,8 +356,8 @@ export class Bridge {
         this.store.updateInbox(row.id, { status: 'failed', deliver_attempts: attempts, error: error.message });
         await this.#say(row, `没能把这条消息转给 Codex（${error.message}）。请稍后重发。`, 'e');
         const channel = this.channels[row.channel];
-        const cleared = await channel.removeReaction?.(row.message_id, current.reaction_id);
-        if (cleared !== false) await channel.markFailed?.(row.message_id);
+        const cleared = await channel.removeReaction?.(row.message_id, current.reaction_id, { chatId: row.chat_id });
+        if (cleared !== false) await channel.markFailed?.(row.message_id, { chatId: row.chat_id });
         return;
       }
       this.store.updateInbox(row.id, {
@@ -343,7 +373,7 @@ export class Bridge {
       this.store.deleteKv(`pairing:${row.channel}`);
       this.store.updateInbox(row.id, { status: 'command' });
       this.log?.info('已绑定新的主人', { channel: row.channel });
-      await this.#say(row, `已绑定。现在发来的文字会转给这台 Mac 上的 Codex。\n\n${HELP}`);
+      await this.#say(row, `已绑定。现在发来的文字会转给这台 Mac 上的 Codex。\n\n${helpText(row.channel)}`);
       return;
     }
     this.store.updateInbox(row.id, { status: 'ignored', text: null, meta: null });
@@ -434,7 +464,9 @@ export class Bridge {
     const chatKey = row.chat_key;
     switch (command.name) {
       case 'help':
-        return HELP;
+        return helpText(row.channel);
+      case 'weixin-login':
+        return this.actions.weixinLogin ? this.actions.weixinLogin(row, (text, suffix) => this.#say(row, text, suffix)) : '这个桥接进程不支持在手机上登录微信。';
       case 'new': {
         const title = command.arg.replace(/\s+/g, ' ').slice(0, 40) || `会话 ${this.store.sessions(chatKey).length + 1}`;
         const session = await this.createSession(chatKey, title);
@@ -472,14 +504,14 @@ export class Bridge {
       case 'stop':
         return this.#stop(row);
       default:
-        return `不认识的命令 /${command.arg}。\n\n${HELP}`;
+        return `不认识的命令 /${command.arg}。\n\n${helpText(row.channel)}`;
     }
   }
 
   // 取消一条还没交给 Codex 处理的消息，只去掉处理中表情，不另发说明。
   async #cancel(row) {
     this.store.updateInbox(row.id, { status: 'cancelled' });
-    await this.channels[row.channel]?.removeReaction?.(row.message_id, row.reaction_id);
+    await this.channels[row.channel]?.removeReaction?.(row.message_id, row.reaction_id, { chatId: row.chat_id });
   }
 
   // 停下当前会话里正在运行的一轮，并取消这个聊天还没开始处理的消息。
@@ -518,7 +550,7 @@ export class Bridge {
     if (running.length && this.steerDir) {
       markStop(this.steerDir, threadId, running.at(-1).turn_id);
       this.log?.info('用户要求停止', { thread: threadId, turn: running.at(-1).turn_id, cancelled });
-      return ['好的，Codex 做完手头这一步就会停下，正在运行的命令会先跑完。结果回在原来那条消息下面。', extra].filter(Boolean).join('\n');
+      return ['好的，Codex 做完手头这一步就会停下，正在运行的命令会先跑完。结果会照常发回来。', extra].filter(Boolean).join('\n');
     }
     if (cancelled) return `已取消 ${cancelled} 条还没开始处理的消息。`;
     return '现在没有正在处理或排队的消息。';
@@ -530,7 +562,7 @@ export class Bridge {
   async #prepareParts(row) {
     const channel = this.channels[row.channel];
     const meta = parseMeta(row);
-    if (channel.prepare && (meta.resources?.length || meta.merged || meta.parentId)) return channel.prepare(row, meta);
+    if (channel.prepare && (meta.resources?.length || meta.merged || meta.parentId || meta.quote)) return channel.prepare(row, meta);
     return { text: row.text, quote: null, attachments: [] };
   }
 
@@ -548,7 +580,7 @@ export class Bridge {
     const threadId = await this.ensureThread(row.chat_key);
     const label = row.label || this.store.nextLabel(LABEL_PREFIX[row.channel] ?? 'M');
     const clientId = row.client_id || randomUUID();
-    const reactionId = row.reaction_id || await this.channels[row.channel].addTyping?.(row.message_id);
+    const reactionId = row.reaction_id || await this.channels[row.channel].addTyping?.(row.message_id, { chatId: row.chat_id });
     const { body, images } = await this.#prepare(row);
     const turnId = this.#steerTarget(threadId, row.id);
     if (turnId) {
@@ -666,6 +698,7 @@ export class Bridge {
       await this.#retryStuck();
       await this.#flushDue();
       this.#settleSteered();
+      await this.#progressNotices();
       // 只处理本进程接入的渠道。本机模拟和常驻服务共用数据库时互不干扰。
       const rows = this.store.activeInbox().filter((row) => this.channels[row.channel]);
       const byThread = new Map();
@@ -731,7 +764,15 @@ export class Bridge {
     const statuses = await this.codex.turnStatuses(threadId, turnIds);
     for (const turnId of turnIds) {
       const turn = statuses.get(turnId);
+      const group = running.filter(r => r.turn_id === turnId).sort((a, b) => a.id - b.id);
+      const latest = group.at(-1);
+      const feishu = latest.channel === 'feishu';
       if (!turnEnded(turn)) {
+        if (feishu && !latest.task_title && this.channels.feishu?.startPreview &&
+            time - latest.queued_at < this.timing.staleAfter && stopTarget(this.steerDir, threadId) !== turnId) {
+          await this.stream.preview(latest, this.channels.feishu, this.codex)
+            .catch(() => this.log?.warn('读取飞书预览失败', { id: latest.id }));
+        }
         for (const row of running.filter((r) => r.turn_id === turnId)) {
           if (time - row.queued_at >= this.timing.staleAfter) {
             this.#finish(row, '这一轮运行了很久仍没有结束的记录，桥接程序不再等待。请到桌面查看结果。', true);
@@ -739,7 +780,8 @@ export class Bridge {
         }
         continue;
       }
-      const items = await this.codex.turnItems(threadId, turnId);
+      const raw = await this.codex.turnItems(threadId, turnId);
+      const items = feishu ? raw.filter(i => i.type === 'agentMessage' && i.phase === 'final_answer') : raw;
       const stopped = this.steerDir && stopTarget(this.steerDir, threadId) === turnId;
       let answer = pickAnswer(turn, items);
       let failed = answerFailed(turn);
@@ -751,7 +793,7 @@ export class Bridge {
         clearStop(this.steerDir, threadId);
       }
       // 按到达顺序。插进来的消息在这一轮里没有对应的用户消息条目，不能按条目顺序排。
-      const mine = running.filter((row) => row.turn_id === turnId).sort((a, b) => a.id - b.id);
+      const mine = group;
       // 有插话时，答复已经回应了前面几条，前面几条只去掉处理中表情，不再另发说明。
       const steered = mine.some((row) => row.steer_via);
       mine.forEach((row, index) => {
@@ -759,6 +801,32 @@ export class Bridge {
         if (last) this.#finish(row, answer, failed);
         else this.#finish(row, steered ? null : `这条和你后面发的「${preview(mine.at(-1))}」一起处理了，答复在那条下面。`, failed);
       });
+    }
+  }
+
+  // 微信不能像飞书那样加处理中表情和更新同一条回复。和 Hermes 一样，答复还没好时每 3 分钟说一句还在处理。
+  // 从这个聊天最近一次收到机器人的消息算起，后台任务不算，它的结果由入口会话转告。
+  async #progressNotices() {
+    const time = this.now();
+    for (const [name, channel] of Object.entries(this.channels)) {
+      const every = channel?.progressEvery;
+      if (!every) continue;
+      const rows = this.store.db.prepare(`SELECT * FROM inbox WHERE channel = ? AND task_title IS NULL
+        AND status IN ('delivering', 'steer', 'queued', 'running') ORDER BY id`).all(name);
+      const byChat = new Map();
+      for (const row of rows) {
+        if (!byChat.has(row.chat_key)) byChat.set(row.chat_key, []);
+        byChat.get(row.chat_key).push(row);
+      }
+      for (const [chatKey, list] of byChat) {
+        const since = Math.max(list[0].created_at, this.store.lastSaidAt(chatKey));
+        if (time - since < every) continue;
+        // 发送失败也要隔 3 分钟再试，不在每次轮询时重发。
+        this.store.markSaid(chatKey);
+        const waited = minutesSince(list[0].created_at, time);
+        const started = list.some((row) => row.status === 'running' || row.status === 'steer');
+        await this.#say(list.at(-1), started ? `还在处理，已经 ${waited}。` : `还在排队，桌面上的 Codex 还没开始处理，已经 ${waited}。`, `p${time}`);
+      }
     }
   }
 
@@ -774,21 +842,29 @@ export class Bridge {
     const channel = this.channels[row.channel];
     if (!channel) return;
     if (row.answer == null) {
+      if (row.channel === 'feishu') {
+        await this.stream.finish(row, channel, '已合并到后续答复。');
+        this.stream.clear(row);
+      }
       this.store.updateInbox(row.id, { status: 'done', error: null });
-      await channel.removeReaction?.(row.message_id, row.reaction_id);
+      await channel.removeReaction?.(row.message_id, row.reaction_id, { chatId: row.chat_id });
       return;
     }
+    const text = row.answer;
     try {
-      await channel.reply(replyTarget(row), row.answer, `cxim-${row.id}-a`, { chatId: row.chat_id });
+      const edited = row.channel === 'feishu' && await this.stream.finish(row, channel, text);
+      if (!edited) await channel.reply(replyTarget(row), text, `cxim-${row.id}-a`, { chatId: row.chat_id });
       this.store.updateInbox(row.id, { status: 'done', error: null });
+      this.store.markSaid(row.chat_key);
+      if (row.channel === 'feishu') this.stream.clear(row);
       // 后台任务没有自己的手机消息，不加减表情，结果开头已经写明做没做完。
       if (row.task_title) {
         this.log?.info('已发回后台任务的结果', { id: row.id, chars: row.answer.length });
         return;
       }
-      const cleared = await channel.removeReaction?.(row.message_id, row.reaction_id);
+      const cleared = await channel.removeReaction?.(row.message_id, row.reaction_id, { chatId: row.chat_id });
       // 处理中表情没移除掉时不再叠加失败表情，免得两个状态同时显示。
-      if (row.outcome === 'failed' && cleared !== false) await channel.markFailed?.(row.message_id);
+      if (row.outcome === 'failed' && cleared !== false) await channel.markFailed?.(row.message_id, { chatId: row.chat_id });
       this.log?.info('已回复', { id: row.id, label: row.label, chars: row.answer.length });
     } catch (error) {
       const attempts = row.reply_attempts + 1;
@@ -800,6 +876,8 @@ export class Bridge {
         error: error.message,
       });
       this.log?.warn('回复失败', { id: row.id, attempts, error: error.message });
+      // 彻底放弃时去掉处理中的状态，微信的正在输入不再续。
+      if (failed && !row.task_title) await channel.removeReaction?.(row.message_id, row.reaction_id, { chatId: row.chat_id }).catch(() => {});
     }
   }
 }

@@ -12,9 +12,10 @@ import { loadConfig, saveConfig } from '../src/config.mjs';
 import { FeishuRegistration, validateCredentials } from '../src/feishu.mjs';
 import { getSecret, setSecret } from '../src/keychain.mjs';
 import { createLogger, silentLogger } from '../src/log.mjs';
-import { BRIDGE_DIR, DB_PATH, HOOK_SCRIPT, HOOKS_FILE, LAUNCH_LABEL, LOG_DIR, PROJECT_DIR, STATE_DIR, STEER_DIR, TASK_ROOT, TIME_ZONE } from '../src/paths.mjs';
+import { BRIDGE_DIR, DB_PATH, HOOK_SCRIPT, HOOKS_FILE, LAUNCH_LABEL, LOG_DIR, PROJECT_DIR, STATE_DIR, STEER_DIR, TASK_ROOT, TIME_ZONE, WEIXIN_KEYCHAIN_SERVICE } from '../src/paths.mjs';
 import { hooksConfig } from '../src/steer.mjs';
-import { runDaemon } from '../src/service.mjs';
+import { runDaemon, saveWeixinAccount } from '../src/service.mjs';
+import { WeixinLogin } from '../src/weixin.mjs';
 import { Store } from '../src/store.mjs';
 
 const run = promisify(execFile);
@@ -111,6 +112,56 @@ async function feishuLoginRounds(qrFile) {
   throw new Error('扫码超时。可以重新运行 feishu login，或用 feishu setup 手动填写 App ID。');
 }
 
+async function readLine(prompt) {
+  process.stdout.write(prompt);
+  return new Promise((resolve) => {
+    let input = '';
+    const onData = (chunk) => {
+      input += chunk.toString();
+      if (!input.includes('\n')) return;
+      process.stdin.off('data', onData);
+      process.stdin.pause();
+      resolve(input.trim());
+    };
+    process.stdin.resume();
+    process.stdin.on('data', onData);
+  });
+}
+
+// 微信扫码绑定机器人。扫码的人成为主人，凭据存进钥匙串。后台服务发现配置变了会自动开始收微信消息。
+async function weixinLogin() {
+  const qrFile = option('qr', path.join(STATE_DIR, 'weixin-login-qr.png'));
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  const config = loadConfig();
+  const existing = config.weixin?.accountId ? await getSecret(config.weixin.accountId, WEIXIN_KEYCHAIN_SERVICE) : null;
+  try {
+    const result = await new WeixinLogin({ localTokens: existing ? [existing] : [] }).run({
+      onQr: async (qr, count) => {
+        await QRCode.toFile(qrFile, qr.url, { width: 480, margin: 2 });
+        fs.chmodSync(qrFile, 0o600);
+        console.log(`QR ${qrFile}`);
+        console.log(`URL ${qr.url}`);
+        console.log(`请用微信扫码（第 ${count}/3 个码）。`);
+      },
+      onScanned: () => console.log('已扫码，请在微信里确认。'),
+      readPin: (retry) => readLine(retry ? '数字不对，请重新输入手机微信上显示的数字：' : '请输入手机微信上显示的数字：'),
+    });
+    if (result.alreadyBound) {
+      console.log('OK 这个微信已经接入过，不用重复绑定。');
+      return;
+    }
+    await saveWeixinAccount(result);
+    console.log(`OK 微信机器人已接入，账号 ${result.accountId}，凭据已存入钥匙串。${result.userId ? '扫码的微信已设为主人。' : ''}`);
+    if (!result.userId) {
+      const store = new Store(DB_PATH);
+      console.log(`没有拿到扫码人的 ID。请在微信里给机器人发配对码 ${newPairing(store, 'weixin')} 完成绑定（30 分钟内有效）。`);
+      store.close();
+    }
+  } finally {
+    fs.rmSync(qrFile, { force: true });
+  }
+}
+
 async function readSecretFromInput(prompt) {
   if (!process.stdin.isTTY) {
     const chunks = [];
@@ -156,12 +207,12 @@ async function feishuSetup() {
 
 function plistXml(nodePath) {
   const esc = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const logFile = path.join(LOG_DIR, 'daemon.log');
   // 安装时设置的 CODEX_IM_* 变量（例如 CODEX_IM_CLI）一并写进服务，后台进程和命令行用同一套设置。
   const extra = Object.entries(process.env)
     .filter(([key]) => key.startsWith('CODEX_IM_'))
     .map(([key, value]) => `\n    <key>${esc(key)}</key><string>${esc(value)}</string>`)
     .join('');
+  const logFile = path.join(LOG_DIR, 'daemon.log');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -266,16 +317,23 @@ async function status() {
   console.log(`项目目录 ${config.projectDir || PROJECT_DIR}`);
   console.log(`飞书应用 ${appId || '未配置'}${appId ? `（密钥${await getSecret(appId) ? '已在' : '不在'}钥匙串）` : ''}`);
   console.log(`已绑定的飞书用户 ${(config.feishu?.owners || []).length} 个`);
+  const wxId = config.weixin?.accountId;
+  console.log(`微信机器人 ${wxId || '未接入'}${wxId ? `（凭据${await getSecret(wxId, WEIXIN_KEYCHAIN_SERVICE) ? '已在' : '不在'}钥匙串，主人 ${(config.weixin.owners || []).length} 个）` : ''}`);
   const agent = await run('/bin/launchctl', ['print', `${domainTarget}/${LAUNCH_LABEL}`]).then((r) => r.stdout).catch(() => null);
   console.log(`后台服务 ${agent ? (/state = running/.test(agent) ? '运行中' : '已加载但未运行') : '未安装'}`);
   if (fs.existsSync(DB_PATH)) {
     const store = new Store(DB_PATH);
+    const names = {
+      ready: '已连接', connected: '已连接', connecting: '连接中', reconnecting: '重连中', error: '出错',
+      locked: '被另一个进程占用', stopped: '已停止', failed: '已退出', expired: '登录已失效，需要重新扫码',
+    };
+    const when = (at) => new Date(at).toLocaleString('zh-CN', { timeZone: TIME_ZONE, hour12: false });
     const link = JSON.parse(store.getKv('feishu:status') || 'null');
     if (link) {
-      const names = { ready: '已连接', connected: '已连接', reconnecting: '重连中', error: '出错', locked: '被另一个进程占用', stopped: '已停止' };
-      const at = new Date(link.at).toLocaleString('zh-CN', { timeZone: TIME_ZONE, hour12: false });
-      console.log(`飞书长连接 ${names[link.state] ?? link.state}（${at} 更新）${link.bot ? `，机器人「${link.bot}」` : ''}`);
+      console.log(`飞书长连接 ${names[link.state] ?? link.state}（${when(link.at)} 更新）${link.bot ? `，机器人「${link.bot}」` : ''}`);
     }
+    const wx = JSON.parse(store.getKv('weixin:status') || 'null');
+    if (wx && config.weixin?.accountId) console.log(`微信长轮询 ${names[wx.state] ?? wx.state}（${when(wx.at)} 更新）`);
     const counts = store.db.prepare('SELECT status, COUNT(*) AS n FROM inbox GROUP BY status').all();
     console.log(`消息 ${counts.map((c) => `${c.status} ${c.n}`).join('，') || '无'}`);
     for (const s of store.db.prepare('SELECT * FROM sessions ORDER BY id').all()) {
@@ -347,6 +405,12 @@ function taskDir() {
   return dir;
 }
 
+// 微信的消息不能挂在某条消息下面，结果直接发到聊天里。
+function resultNote(origin) {
+  if (origin.channel === 'weixin') return '做完后结果会自动发到用户的微信聊天里。';
+  return '做完后结果会自动发到手机上，回在用户这条消息下面。';
+}
+
 const TASK_STATUS = { queued: '排队中', running: '进行中', replying: '已完成', done: '已完成', failed: '失败', cancelled: '已取消' };
 
 // 给手机入口会话里的 Codex 用：把复杂的工作交给另一个会话，做完后结果自动发回手机。
@@ -380,12 +444,12 @@ async function task() {
       if (!title) throw new Error('新开会话要用 --title 给个标题');
       const cwd = taskDir();
       const result = await bridge.startTask({ origin, text, title: title.slice(0, 40), cwd });
-      console.log(`OK 已新开会话「${result.title}」(${result.threadId})，工作目录 ${cwd}。做完后结果会自动发到手机上，回在用户这条消息下面。`);
+      console.log(`OK 已新开会话「${result.title}」(${result.threadId})，工作目录 ${cwd}。${resultNote(origin)}`);
     } else {
       const target = option('thread');
       if (!target) throw new Error('用 --thread 指定会话 ID');
       const result = await bridge.startTask({ origin, text, threadId: target, title: option('title') });
-      console.log(`OK 已交给会话「${result.title}」(${result.threadId})。做完后结果会自动发到手机上，回在用户这条消息下面。`);
+      console.log(`OK 已交给会话「${result.title}」(${result.threadId})。${resultNote(origin)}`);
     }
   } finally {
     codex.close();
@@ -466,7 +530,8 @@ const usage = `用法：codex-im <命令>
   status                      查看配置和运行状态
   feishu login                飞书扫码，自动创建机器人并保存凭据
   feishu setup --app-id ID    手动填写 App ID，App Secret 从输入读取
-  pair                        生成新的配对码
+  weixin login                微信扫码绑定 ClawBot 机器人，扫码的人成为主人
+  pair [--channel weixin]     生成新的配对码
   session list|new 标题|use 序号   在 IM 会话里管理当前聊天的会话
   task new --title 标题 [--cwd 目录 | --dir 英文短名] "说明"   新开会话做一件事，做完把结果发回手机
   task send --thread 会话ID "说明" | task list                交给已有会话做，或查看后台任务
@@ -485,9 +550,16 @@ async function main() {
       if (sub === 'setup') return feishuSetup();
       break;
     }
+    case 'weixin': {
+      const sub = rest.shift();
+      if (sub === 'login') return weixinLogin();
+      break;
+    }
     case 'pair': {
+      const channel = option('channel', 'feishu');
+      if (!['feishu', 'weixin'].includes(channel)) throw new Error('--channel 只能是 feishu 或 weixin');
       const store = new Store(DB_PATH);
-      console.log(`配对码 ${newPairing(store)}，30 分钟内在飞书里发给机器人即可绑定。`);
+      console.log(`配对码 ${newPairing(store, channel)}，30 分钟内在${channel === 'weixin' ? '微信' : '飞书'}里发给机器人即可绑定。`);
       store.close();
       return;
     }

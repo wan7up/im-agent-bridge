@@ -265,7 +265,7 @@ test('进行中的轮次不会被当成中断，后面开了新一轮才按中�
   t.codex.turns.get(thread).set('turn-later', { id: 'turn-later', status: 'completed', completedAt: 2 });
   await t.bridge.tick();
   await t.bridge.tick();
-  assert.match(t.channel.replies.at(-1).text, /被中断了。中断前的最后一条消息：\n\n处理到一半/);
+  assert.equal(t.channel.replies.at(-1).text, '这一轮被中断了，没有完成。');
 });
 
 test('回复失败后按退避重试，成功后不再重复', async () => {
@@ -426,6 +426,13 @@ test('图片消息不会被当成命令，纯文字的 / 开头才是命令', as
   const t = setup();
   await t.send('/状态', { meta: { type: 'post', resources: [{ kind: 'image', key: 'k' }] } });
   assert.equal(t.codex.queued.length, 1);
+});
+
+test('飞书按富文本发来、没有附件的 / 开头消息也当命令', async () => {
+  const t = setup();
+  await t.send('/状态', { meta: { type: 'post', resources: [] } });
+  assert.equal(t.codex.queued.length, 0);
+  assert.match(t.channel.replies.at(-1).text, /^当前会话/);
 });
 
 test('失败的轮次在答复后换成失败表情，处理中表情没移除时不叠加', async () => {
@@ -1062,4 +1069,124 @@ test('后台任务：/状态 单独列出，/停止 不取消它，排队太久�
   t.advance(2 * 60 * 1000);
   await t.bridge.tick();
   assert.ok(t.channel.replies.some((r) => r.messageId === 'om_1' && r.text === '「整理照片」还在排队，桌面上的 Codex 还没开始处理。开始后会照常回复。'));
+});
+
+import { stageParagraph } from '../src/feishu-stream.mjs';
+
+async function streamingFixture() {
+  const t = steerSetup();
+  t.codex.latestFinal = async (thread, turn) => (await t.codex.turnItems(thread, turn))
+    .findLast(i => i.type === 'agentMessage' && i.phase === 'final_answer')?.text;
+  const messages = [];
+  const channel = new FeishuChannel({ appId: 'cli_test', appSecret: 'x' });
+  channel.client = { im: { message: {
+    reply: async ({ data }) => {
+      messages.push(JSON.parse(data.content).text);
+      return { code: 0, data: { message_id: 'om_preview' } };
+    },
+    update: async ({ path, data }) => {
+      assert.equal(path.message_id, 'om_preview');
+      messages.push(JSON.parse(data.content).text);
+      return { code: 0 };
+    },
+  } } };
+  t.channel.startPreview = channel.startPreview.bind(channel);
+  t.channel.editReply = channel.editReply.bind(channel);
+  await t.send('详细说明');
+  const [thread] = t.codex.threads.keys();
+  const turn = t.codex.consume(thread);
+  const items = t.codex.items.get(thread);
+  for (const type of ['agentMessage', 'reasoning', 'commandExecution']) {
+    items.push({ turnId: turn, item: { type, phase: 'commentary', text: '不能外发' } });
+  }
+  await t.bridge.tick();
+  assert.deepEqual(messages, []);
+  const finish = async (text, status = 'completed') => {
+    t.codex.complete(thread, turn, [{ phase: 'final_answer', text }], status);
+    await t.bridge.tick();
+    await t.bridge.tick();
+  };
+  return { ...t, thread, turn, items, messages, finish };
+}
+
+test('飞书分段在完成前可见，节流合并，最终覆盖校准且只回复一次', async () => {
+  const t = await streamingFixture();
+  assert.equal(stageParagraph(t.store, 'other', '错误'), false);
+  const add = text => assert.ok(stageParagraph(t.store, t.thread, text));
+  add('第一段');
+  await t.bridge.tick();
+  assert.deepEqual(t.messages, ['第一段']);
+  add('第二段');
+  await t.bridge.tick();
+  assert.equal(t.messages.length, 1);
+  t.advance(2000);
+  await t.bridge.tick();
+  assert.equal(t.messages.at(-1), '第一段\n\n第二段');
+  await t.finish('第一段\n\n第二段。');
+  assert.equal(t.messages.length, 3);
+  assert.equal(t.messages.at(-1), '第一段\n\n第二段。');
+  assert.equal(t.channel.replies.length, 0);
+  assert.equal(t.store.getKv('stream:1'), null);
+});
+
+test('飞书只取明确的最终正文快照，编辑有上限，中断收尾', async () => {
+  const t = await streamingFixture();
+  const item = { type: 'agentMessage', phase: 'final_answer', text: '正文' };
+  t.items.push({ turnId: t.turn, item });
+  for (let i = 0; i < 25; i++) {
+    t.advance(2000);
+    await t.bridge.tick();
+    item.text += '字';
+  }
+  assert.equal(t.messages[0], '正文');
+  assert.equal(t.messages.length, 18);
+  await t.finish('已停', 'interrupted');
+  assert.match(t.messages.at(-1), /中断.*\n\n已停/);
+  assert.equal(t.channel.replies.length, 0);
+});
+
+test('飞书首发失败、编辑失败均回退，普通回复重试不重复编辑', async () => {
+  for (const first of [true, false]) {
+    const t = await streamingFixture();
+    let calls = 0;
+    t.channel[first ? 'startPreview' : 'editReply'] = async () => { calls++; throw Error('offline'); };
+    stageParagraph(t.store, t.thread, '开头');
+    await t.bridge.tick();
+    t.channel.failNext = 1;
+    await t.finish('完整结果');
+    t.advance(60000);
+    await t.bridge.tick();
+    await t.bridge.tick();
+    assert.equal(calls, 1);
+    assert.deepEqual(t.channel.replies.map(r => r.text), ['完整结果']);
+  }
+});
+
+test('飞书预览后重建桥接实例，停止冻结更新，结束在原消息收尾', async () => {
+  const t = await streamingFixture();
+  stageParagraph(t.store, t.thread, '已有正文', t.steerDir);
+  await t.bridge.tick();
+  await t.send('/停止');
+  assert.equal(stageParagraph(t.store, t.thread, '不再追加', t.steerDir), false);
+  t.store.setKv('stopped:' + t.turn, '1');
+  const recovered = new Bridge({ store: t.store, codex: t.codex, channels: { feishu: t.channel },
+    projectDir: PROJECT, steerDir: t.steerDir, now: t.bridge.now, getConfig: () => t.config });
+  t.advance(3000);
+  await recovered.tick();
+  assert.deepEqual(t.messages, ['已有正文']);
+  t.codex.complete(t.thread, t.turn, [{ phase: 'final_answer', text: '已停下。' }]);
+  await recovered.tick();
+  assert.deepEqual(t.messages, ['已有正文', '已停下。']);
+  assert.equal(t.channel.replies.length, 1); // 只有停止命令的确认
+});
+
+test('桌面读取器仅选择指定轮次的最终消息', async () => {
+  const { CodexGateway } = await import('../src/codex.mjs');
+  const gateway = new CodexGateway();
+  gateway.reader.call = async () => ({ data: [
+    { turnId: 'x', item: { type: 'agentMessage', phase: 'final_answer', text: '别的轮次' } },
+    { turnId: 'y', item: { type: 'agentMessage', phase: 'commentary', text: '进度' } },
+    { turnId: 'y', item: { type: 'agentMessage', phase: 'final_answer', text: '正确' } },
+  ] });
+  assert.equal(await gateway.latestFinal('t', 'y'), '正确');
 });

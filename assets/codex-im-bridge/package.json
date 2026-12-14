@@ -1,0 +1,20 @@
+{
+  "name": "codex-im-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "把飞书机器人和微信 ClawBot 的私聊消息转入本机 Codex 桌面项目里的会话，并把最终答复发回",
+  "type": "module",
+  "bin": {
+    "codex-im": "bin/codex-im.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.77.0",
+    "qrcode": "1.5.4"
+  }
+}

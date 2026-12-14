@@ -152,6 +152,29 @@ export class FeishuChannel {
     }
   }
 
+  async startPreview(messageId, chatId, text, uuid) {
+    const result = await this.#sendOne(messageId, chatId, buildPayload(text, false), uuid);
+    return result?.data?.message_id ?? result?.message_id;
+  }
+
+  async editReply(id, text, final) {
+    const update = data => this.#check(this.client.im.message.update({ path: { message_id: id }, data }));
+    // 超长正文交还原分片逻辑，避免截断。富文本超限时保留原文。
+    if (Buffer.byteLength(JSON.stringify({ text })) > 145000) throw new Error('需要分片');
+    if (final && looksLikeMarkdown(text) && text.length <= 4000) {
+      try { return await update(buildPayload(text, true)); } catch {}
+    }
+    return update(buildPayload(text, false));
+  }
+
+  // 发一张本机图片，目前只用来发微信登录的二维码。需要 im:resource 权限，上传失败时由调用方改发链接。
+  async replyImage(messageId, file, uuid, { chatId } = {}) {
+    const upload = await this.#check(this.client.im.image.create({ data: { image_type: 'message', image: fs.createReadStream(file) } }));
+    const imageKey = upload?.image_key ?? upload?.data?.image_key;
+    if (!imageKey) throw new Error('上传图片没有返回 image_key');
+    return this.#sendOne(messageId, chatId, { msg_type: 'image', content: JSON.stringify({ image_key: imageKey }) }, uuid);
+  }
+
   async #sendOne(messageId, chatId, payload, uuid) {
     if (messageId && !this.gone.has(messageId)) {
       try {

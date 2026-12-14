@@ -124,6 +124,22 @@ export class Store {
     return this.db.prepare(`SELECT DISTINCT chat_key FROM inbox WHERE status = 'held'`).all().map((row) => row.chat_key);
   }
 
+  // 正在退避重试的答复改为马上重试。返回改了的条数。
+  retryRepliesNow(chatKey) {
+    const result = this.db.prepare(`UPDATE inbox SET next_attempt_at = 0, updated_at = ? WHERE chat_key = ? AND status = 'replying' AND reply_attempts > 0`)
+      .run(this.now(), chatKey);
+    return Number(result.changes);
+  }
+
+  // 机器人最近一次给这个聊天发消息的时间，用来决定什么时候说一句还在处理。
+  markSaid(chatKey) {
+    this.setKv(`said:${chatKey}`, String(this.now()));
+  }
+
+  lastSaidAt(chatKey) {
+    return Number(this.getKv(`said:${chatKey}`) ?? 0);
+  }
+
   pendingCount(chatKey) {
     return this.db.prepare(`SELECT COUNT(*) AS n FROM inbox WHERE chat_key = ? AND task_title IS NULL AND status IN ('received', 'held', 'delivering', 'steer', 'queued', 'running', 'replying')`)
       .get(chatKey).n;
@@ -153,7 +169,12 @@ export class Store {
   prune(cutoff) {
     const result = this.db.prepare(`DELETE FROM inbox WHERE status IN ('done', 'failed', 'expired', 'ignored', 'command', 'merged', 'cancelled') AND updated_at < ?`)
       .run(cutoff);
+    this.db.exec(`DELETE FROM kv WHERE (key LIKE 'stream:%' OR key LIKE 'paragraph:%')
+      AND CAST(substr(key, instr(key, ':') + 1) AS INTEGER) NOT IN (SELECT id FROM inbox)`);
     this.db.prepare(`DELETE FROM kv WHERE key LIKE 'stopped:%' AND CAST(value AS INTEGER) < ?`).run(cutoff);
+    // 微信分段发送的进度，正常发完就删，发到一半放弃的留到这里清掉。
+    this.db.prepare(`DELETE FROM kv WHERE key LIKE 'weixin:sent:%' AND json_valid(value) AND json_extract(value, '$.at') < ?`).run(cutoff);
+    this.db.prepare(`DELETE FROM kv WHERE key LIKE 'said:%' AND CAST(value AS INTEGER) < ?`).run(cutoff);
     return Number(result.changes);
   }
 
